@@ -1,0 +1,27 @@
+[project]
+name = "wallpaperia"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "accelerate>=1.16.0",
+    "diffusers",
+    "hf-xet>=1.8.2",
+    "huggingface-hub>=2.7.0",
+    "ltx-core-mlx",
+    "ltx-pipelines-mlx",
+    "numpy>=2.5.5",
+    "opencv-python-headless>=5.1.0.95",
+    "peft>=0.22.0",
+    "pillow>=13.0.0",
+    "protobuf>=7.37.0",
+    "safetensors>=0.8.0",
+    "sentencepiece>=0.2.3",
+    "torch>=2.15.0",
+    "torchvision>=0.29.2",
+    "transformers>=5.17",
+]
+
+[tool.uv.sources]
+diffusers = { git = "https://github.com/huggingface/diffusers" }
+ltx-core-mlx = { git = "https://github.com/dgrauet/ltx-2-mlx", subdirectory = "packages/ltx-core-mlx", rev = "fb838fbdde30b8f93b6bdf27099528946181c524" }
+ltx-pipelines-mlx = { git = "https://github.com/dgrauet/ltx-2-mlx", subdirectory = "packages/ltx-pipelines-mlx", rev = "fb838fbdde30b8f93b6bdf27099528946181c524" }
