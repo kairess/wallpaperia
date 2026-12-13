@@ -193,34 +193,96 @@ def _covers(T: np.ndarray, width: int, height: int, tol: float) -> bool:
     return xs.min() <= tol and ys.min() <= tol and xs.max() >= width - tol and ys.max() >= height - tol
 
 
+def _corners(P: np.ndarray, src_size: tuple[int, int]) -> np.ndarray:
+    sw, sh = src_size
+    return _h(P) @ np.array([[0, sw, 0, sw], [0, 0, sh, sh], [1, 1, 1, 1]], dtype=np.float64)
+
+
+def edge_fill(base: np.ndarray, box: tuple[float, float, float, float], width: int, height: int,
+              margin: float, max_rate: float = 0.45) -> tuple[tuple[np.ndarray, np.ndarray] | None, dict]:
+    """원본을 계획한 자리에 두려고 모델 출력을 옮기면(base: 최종 좌표 -> 모델 출력 좌표), 화면 가장자리에
+    모델 출력 밖을 가리키는 띠가 생긴다. 원본에서 먼 쪽 배경을 늘려 그 띠를 채우는 보정을 만든다.
+
+    변마다 가장자리에서 원본 쪽으로 가며 줄어드는 2차 곡선만큼 표본 위치를 안쪽으로 당긴다. 그래서 화면 끝
+    (보통 하늘·천장·바닥)이 가장 많이 늘고 원본 바로 옆은 그대로다. 원본이 화면 좌우 끝까지 차 있으면
+    좌우 보정은 원본 위아래의 생성 영역에만 준다.
+    돌려주는 값: (x 보정, y 보정) 모델 좌표 오프셋 배열, 또는 화면 끝을 max_rate보다 많이 늘려야 하면 None."""
+    l, t, r, b = box
+    W, H = width, height
+    ys, xs = np.mgrid[0:H, 0:W].astype(np.float32)
+    qx = base[0, 0] * xs + base[0, 1] * ys + base[0, 2]
+    qy = base[1, 0] * xs + base[1, 1] * ys + base[1, 2]
+    fx, fy = np.zeros((H, W), np.float32), np.zeros((H, W), np.float32)
+    # 원본 위아래 생성 영역에서 1, 원본 높이 안에서 0 (좌우 보정이 원본 경계의 블렌딩 띠를 흔들지 않게)
+    outside = np.clip(np.maximum(t - ys, ys - b), 0, None) / max(margin, 1)
+    vfade = np.clip(outside, 0, 1) ** 2 * (3 - 2 * np.clip(outside, 0, 1))
+    deficits = {"top": max(0.0, -float(qy[0].min())), "bottom": max(0.0, float(qy[-1].max()) - (H - 1)),
+                "left": max(0.0, -float(qx[:, 0].min())), "right": max(0.0, float(qx[:, -1].max()) - (W - 1))}
+    for side, d in deficits.items():
+        if d < 0.5:
+            continue
+        if side == "top":
+            span, k, fade = t - margin, 1 - ys / max(t - margin, 1), 1
+        elif side == "bottom":
+            span, k, fade = H - 1 - (b + margin), (ys - (b + margin)) / max(H - 1 - (b + margin), 1), 1
+        elif side == "left":
+            touches = l <= margin
+            span = W / 4 if touches else l - margin
+            k, fade = 1 - xs / max(span, 1), vfade if touches else 1
+        else:
+            touches = r >= W - margin
+            span = W / 4 if touches else W - 1 - (r + margin)
+            k, fade = (xs - (W - 1 - span)) / max(span, 1), vfade if touches else 1
+        if span <= 0 or 2 * d / span > max_rate:
+            return None, {"fill": f"too-much-{side}", "fill_px": round(d)}
+        k = np.clip(k, 0, None)
+        shift = d * k * k * fade
+        if side == "top":
+            fy += shift
+        elif side == "bottom":
+            fy -= shift
+        elif side == "left":
+            fx += shift
+        else:
+            fx -= shift
+    filled = {s: round(d) for s, d in deficits.items() if d >= 0.5}
+    return (fx, fy), ({"fill_px": filled} if filled else {})
+
+
 def warp_generated(full: np.ndarray, M: np.ndarray, F: np.ndarray, P: np.ndarray, src_size: tuple[int, int],
-                   reach: float) -> tuple[np.ndarray, float]:
+                   reach: float, fill: tuple[np.ndarray, np.ndarray] | None = None) -> tuple[np.ndarray, float]:
     """모델 출력(최종 해상도)을 원본이 P 자리에 붙는 최종 좌표로 옮긴다.
 
     M(균등 배율)만큼 옮기는 것이 기본이다. 모델이 원본을 F 모양(가로·세로 비율이 다름)으로 그렸으면,
     원본 근처는 F 대응을 따라 경계가 정확히 맞게 하고, 원본에서 reach 픽셀까지 멀어지며 기본 이동으로
-    돌아간다. 생성 영역만 살짝 늘거나 줄고, 원본 픽셀은 그대로다.
+    돌아간다. fill(edge_fill)이 있으면 화면 가장자리의 빈 띠를 바깥 배경을 늘려 채운다.
+    생성 영역만 살짝 늘거나 줄고, 원본 픽셀은 그대로다.
     돌려주는 값: 옮긴 이미지, 원본 모서리에서 F와 M이 어긋나던 최대 거리(px)."""
     H, W = full.shape[:2]
     sw, sh = src_size
     P_inv = np.linalg.inv(_h(P))
     base, exact = (_h(M) @ P_inv)[:2], (_h(F) @ P_inv)[:2]  # 최종 좌표 -> 모델 출력 좌표
-    corners = _h(P) @ np.array([[0, sw, 0, sw], [0, 0, sh, sh], [1, 1, 1, 1]], dtype=np.float64)
-    gap = float(np.linalg.norm((exact - base) @ corners, axis=0).max())
-    if gap < 1:
+    gap = float(np.linalg.norm((exact - base) @ _corners(P, src_size), axis=0).max())
+    if gap < 1 and fill is None:
         if P is M:
             return full, gap
         T = _h(P) @ np.linalg.inv(_h(M))
         return cv2.warpAffine(full, T[:2], (W, H), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE), gap
 
-    hard = cv2.warpAffine(np.full((sh, sw), 255, np.uint8), P, (W, H), flags=cv2.INTER_NEAREST)
-    dist = cv2.distanceTransform((hard == 0).astype(np.uint8), cv2.DIST_L2, 5)
-    t = np.clip(dist / reach, 0, 1)
-    w = 1 - t * t * (3 - 2 * t)  # 원본 안과 경계 = 1, reach 밖 = 0 (smoothstep)
     ys, xs = np.mgrid[0:H, 0:W].astype(np.float32)
-    d = exact - base
-    mx = base[0, 0] * xs + base[0, 1] * ys + base[0, 2] + w * (d[0, 0] * xs + d[0, 1] * ys + d[0, 2])
-    my = base[1, 0] * xs + base[1, 1] * ys + base[1, 2] + w * (d[1, 0] * xs + d[1, 1] * ys + d[1, 2])
+    mx = base[0, 0] * xs + base[0, 1] * ys + base[0, 2]
+    my = base[1, 0] * xs + base[1, 1] * ys + base[1, 2]
+    if gap >= 1:
+        hard = cv2.warpAffine(np.full((sh, sw), 255, np.uint8), P, (W, H), flags=cv2.INTER_NEAREST)
+        dist = cv2.distanceTransform((hard == 0).astype(np.uint8), cv2.DIST_L2, 5)
+        t = np.clip(dist / reach, 0, 1)
+        w = 1 - t * t * (3 - 2 * t)  # 원본 안과 경계 = 1, reach 밖 = 0 (smoothstep)
+        d = exact - base
+        mx += w * (d[0, 0] * xs + d[0, 1] * ys + d[0, 2])
+        my += w * (d[1, 0] * xs + d[1, 1] * ys + d[1, 2])
+    if fill is not None:
+        mx += fill[0]
+        my += fill[1]
     out = cv2.remap(full, mx.astype(np.float32), my.astype(np.float32), cv2.INTER_LANCZOS4,
                     borderMode=cv2.BORDER_REPLICATE)
     return out, gap
@@ -230,10 +292,12 @@ def composite(generated: Image.Image, src: Image.Image, layout: Layout, feather:
               align: bool = True, color_match: bool = True) -> tuple[Image.Image, dict]:
     """생성 결과를 최종 해상도로 올리고, 원본 영역은 원본 픽셀로 되돌린다.
 
-    align=True면 모델이 원본을 그린 위치·배율을 찾아 둘을 맞춘다.
-      - 모델 출력을 움직여 원본을 계획한 자리에 둘 수 있으면 그렇게 한다 (모델이 원본을 작게 그려
-        옆에 원본에 없던 띠를 만든 경우, 그 띠는 화면 밖으로 밀려난다).
-      - 모델이 원본을 크게 그려 그렇게 하면 화면 가장자리가 비는 경우에는, 모델이 그린 자리에 원본을 붙인다.
+    align=True면 모델이 원본을 그린 위치·배율을 찾아 둘을 맞춘다. 원본은 늘 계획한 자리에 둔다
+    (모델이 원본을 위로 옮겨 그려도 얼굴 높이가 모델마다 같게).
+      - 모델 출력을 움직여 원본을 계획한 자리에 두고, 그래도 화면을 다 덮으면 그대로 쓴다 (모델이 원본을
+        작게 그려 옆에 원본에 없던 띠를 만든 경우, 그 띠는 화면 밖으로 밀려난다).
+      - 옮긴 모델 출력이 화면 가장자리를 비우면, 원본에서 먼 바깥 배경을 늘려 채운다 (edge_fill).
+      - 그러려면 너무 많이 늘려야 할 때만 모델이 그린 자리에 원본을 붙인다.
       - 모델이 원본을 가로·세로 다른 비율로 그렸으면 경계 근처의 생성 영역을 그 모양에 맞춘다 (warp_generated).
     color_match=True면 생성 영역의 색을 원본에 맞춘다 (원본 픽셀은 그대로)."""
     W, H = layout.width, layout.height
@@ -245,9 +309,17 @@ def composite(generated: Image.Image, src: Image.Image, layout: Layout, feather:
     else:
         # 모델 출력 좌표 -> 계획 좌표. 이렇게 옮긴 모델 출력이 화면을 다 덮으면 계획한 배치를 쓴다
         T = _h(M_plan) @ np.linalg.inv(_h(M))
-        P = M_plan if _covers(T, W, H, tol=4) else M
-        full, gap = warp_generated(full, M, F, P, src.size, reach=W / 2)
-        info = {**info, "placement": "planned" if P is M_plan else "model", "affine_gap_px": round(gap, 1)}
+        fill, placement = None, "planned"
+        if _covers(T, W, H, tol=4):
+            P = M_plan
+        else:
+            c = _corners(M_plan, src.size)
+            box = (c[0].min(), c[1].min(), c[0].max(), c[1].max())
+            fill, fill_info = edge_fill((_h(M) @ np.linalg.inv(_h(M_plan)))[:2], box, W, H, margin=feather)
+            info = {**info, **fill_info}
+            P, placement = (M_plan, "planned+fill") if fill is not None else (M, "model")
+        full, gap = warp_generated(full, M, F, P, src.size, reach=W / 2, fill=fill)
+        info = {**info, "placement": placement, "affine_gap_px": round(gap, 1)}
         M = P
     orig = cv2.warpAffine(np.asarray(src.convert("RGB")), M, (W, H), flags=cv2.INTER_LANCZOS4,
                           borderMode=cv2.BORDER_REPLICATE)
