@@ -19,7 +19,7 @@ from wallpaperia import OUT_DIR, SRC_DIR
 from wallpaperia.backends import BACKENDS, DEVICE
 from wallpaperia.canvas import DEVICES, composite, gen_size, make_layout, place
 
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".avif"}
 
 
 def parse_args():

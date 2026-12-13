@@ -73,8 +73,8 @@ def planned_matrix(src: Image.Image, layout: Layout) -> np.ndarray:
     return np.array([[(r - l) / src.width, 0, l], [0, (b - t) / src.height, t]], dtype=np.float64)
 
 
-def sift_similarity(a: np.ndarray, g: np.ndarray) -> tuple[np.ndarray | None, dict]:
-    """회색조 이미지 a -> g 로 가는 이동·회전·균등 배율 행렬(2x3)을 SIFT + RANSAC으로 추정한다."""
+def sift_matches(a: np.ndarray, g: np.ndarray) -> tuple[tuple[np.ndarray, np.ndarray] | None, dict]:
+    """회색조 이미지 a, g 사이의 SIFT 대응점 (a 좌표, g 좌표). ratio test를 통과한 것만."""
     sift = cv2.SIFT_create(nfeatures=4000)
     ka, da = sift.detectAndCompute(a, None)
     kg, dg = sift.detectAndCompute(g, None)
@@ -84,8 +84,11 @@ def sift_similarity(a: np.ndarray, g: np.ndarray) -> tuple[np.ndarray | None, di
     good = [m for m, n in (p for p in matches if len(p) == 2) if m.distance < 0.75 * n.distance]
     if len(good) < 20:
         return None, {"align": "few-matches", "matches": len(good)}
-    pa = np.float32([ka[m.queryIdx].pt for m in good])
-    pg = np.float32([kg[m.trainIdx].pt for m in good])
+    return (np.float32([ka[m.queryIdx].pt for m in good]), np.float32([kg[m.trainIdx].pt for m in good])), {}
+
+
+def fit_similarity(pa: np.ndarray, pg: np.ndarray) -> tuple[np.ndarray | None, dict]:
+    """대응점 pa -> pg 로 가는 이동·회전·균등 배율 행렬(2x3), RANSAC."""
     A, inliers = cv2.estimateAffinePartial2D(pa, pg, method=cv2.RANSAC, ransacReprojThreshold=3.0)
     if A is None:
         return None, {"align": "ransac-failed"}
@@ -93,29 +96,59 @@ def sift_similarity(a: np.ndarray, g: np.ndarray) -> tuple[np.ndarray | None, di
     scale = float(np.hypot(A[0, 0], A[1, 0]))
     angle = float(np.degrees(np.arctan2(A[1, 0], A[0, 0])))
     info = {"align_inliers": n_in, "align_scale": round(scale, 3), "align_angle": round(angle, 2)}
-    if n_in < 25 or n_in / len(good) < 0.25 or not (0.7 < scale < 1.45) or abs(angle) > 3:
+    if n_in < 25 or n_in / len(pa) < 0.25 or not (0.7 < scale < 1.45) or abs(angle) > 3:
         return None, {**info, "align": "rejected"}
     return A, {**info, "align": "ok"}
 
 
-def estimate_matrix(generated: Image.Image, src: Image.Image, layout: Layout) -> tuple[np.ndarray | None, dict]:
+def fit_affine(pa: np.ndarray, pg: np.ndarray) -> np.ndarray | None:
+    """대응점 pa -> pg 로 가는 일반 아핀 행렬(가로·세로 배율이 달라도 됨). 믿을 만하지 않으면 None."""
+    F, inliers = cv2.estimateAffine2D(pa, pg, method=cv2.RANSAC, ransacReprojThreshold=3.0)
+    if F is None:
+        return None
+    n_in = int(inliers.sum())
+    sx, sy = float(np.hypot(F[0, 0], F[1, 0])), float(np.hypot(F[0, 1], F[1, 1]))
+    shear = float(F[:, 0] @ F[:, 1]) / (sx * sy)
+    if n_in < 25 or n_in / len(pa) < 0.25 or not (0.7 < sx < 1.45 and 0.7 < sy < 1.45) \
+            or abs(sx / sy - 1) > 0.1 or abs(shear) > 0.05:
+        return None
+    return F
+
+
+def sift_similarity(a: np.ndarray, g: np.ndarray) -> tuple[np.ndarray | None, dict]:
+    """회색조 이미지 a -> g 로 가는 이동·회전·균등 배율 행렬(2x3)을 SIFT + RANSAC으로 추정한다."""
+    pts, info = sift_matches(a, g)
+    return (None, info) if pts is None else fit_similarity(*pts)
+
+
+def estimate_matrix(generated: Image.Image, src: Image.Image, layout: Layout
+                    ) -> tuple[np.ndarray | None, np.ndarray | None, dict]:
     """편집 모델은 원본을 조금 옮기거나 키워서 그리기도 한다. 생성 결과 안에서 원본이 실제로 그려진
-    위치를 SIFT 특징점 + RANSAC(이동·회전·균등 배율)으로 찾아 원본 -> 최종 캔버스 행렬을 돌려준다."""
+    위치를 SIFT 특징점 + RANSAC으로 찾아 원본 -> 최종 캔버스 행렬 둘을 돌려준다.
+
+    M: 이동·회전·균등 배율. 원본을 붙일 자리를 정하는 데 쓴다 (원본 비율은 바꾸지 않는다).
+    F: 일반 아핀. 모델이 원본을 가로·세로 다른 비율로 그린 모양 그대로 (예: 세로로 2% 늘림).
+       M만 쓰면 가운데는 맞아도 위아래 경계가 어긋나 원본 내용이 경계 밖에 한 번 더 보인다."""
     gw, gh = generated.size
     # 생성 해상도에서 원본이 차지할 크기로 맞춰 특징점을 찾는다
     l, t, r, b = layout.box
     k = (r - l) * gw / layout.width / src.width
     small = src.convert("L").resize((max(1, round(src.width * k)), max(1, round(src.height * k))), Image.LANCZOS)
-    A, info = sift_similarity(np.asarray(small), np.asarray(generated.convert("L")))
+    pts, info = sift_matches(np.asarray(small), np.asarray(generated.convert("L")))
+    if pts is None:
+        return None, None, info
+    A, info = fit_similarity(*pts)
     if A is None:
-        return None, info
+        return None, None, info
+    F = fit_affine(*pts)
 
-    # 원본 픽셀 -> 축소 원본(k) -> 생성 해상도(A) -> 최종 해상도
+    # 원본 픽셀 -> 축소 원본(k) -> 생성 해상도(A, F) -> 최종 해상도
     to_small = np.array([[k, 0, 0], [0, k, 0], [0, 0, 1]])
     to_final = np.array([[layout.width / gw, 0, 0], [0, layout.height / gh, 0], [0, 0, 1]])
-    M = (to_final @ np.vstack([A, [0, 0, 1]]) @ to_small)[:2]
+    M = (to_final @ _h(A) @ to_small)[:2]
+    F = M if F is None else (to_final @ _h(F) @ to_small)[:2]
     shift = M[:, 2] - planned_matrix(src, layout)[:, 2]
-    return M, {**info, "align": "ok", "align_shift_px": [round(float(s)) for s in shift]}
+    return M, F, {**info, "align": "ok", "align_shift_px": [round(float(s)) for s in shift]}
 
 
 def warped_mask(M: np.ndarray, src: Image.Image, width: int, height: int, feather: int) -> np.ndarray:
@@ -160,6 +193,39 @@ def _covers(T: np.ndarray, width: int, height: int, tol: float) -> bool:
     return xs.min() <= tol and ys.min() <= tol and xs.max() >= width - tol and ys.max() >= height - tol
 
 
+def warp_generated(full: np.ndarray, M: np.ndarray, F: np.ndarray, P: np.ndarray, src_size: tuple[int, int],
+                   reach: float) -> tuple[np.ndarray, float]:
+    """모델 출력(최종 해상도)을 원본이 P 자리에 붙는 최종 좌표로 옮긴다.
+
+    M(균등 배율)만큼 옮기는 것이 기본이다. 모델이 원본을 F 모양(가로·세로 비율이 다름)으로 그렸으면,
+    원본 근처는 F 대응을 따라 경계가 정확히 맞게 하고, 원본에서 reach 픽셀까지 멀어지며 기본 이동으로
+    돌아간다. 생성 영역만 살짝 늘거나 줄고, 원본 픽셀은 그대로다.
+    돌려주는 값: 옮긴 이미지, 원본 모서리에서 F와 M이 어긋나던 최대 거리(px)."""
+    H, W = full.shape[:2]
+    sw, sh = src_size
+    P_inv = np.linalg.inv(_h(P))
+    base, exact = (_h(M) @ P_inv)[:2], (_h(F) @ P_inv)[:2]  # 최종 좌표 -> 모델 출력 좌표
+    corners = _h(P) @ np.array([[0, sw, 0, sw], [0, 0, sh, sh], [1, 1, 1, 1]], dtype=np.float64)
+    gap = float(np.linalg.norm((exact - base) @ corners, axis=0).max())
+    if gap < 1:
+        if P is M:
+            return full, gap
+        T = _h(P) @ np.linalg.inv(_h(M))
+        return cv2.warpAffine(full, T[:2], (W, H), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE), gap
+
+    hard = cv2.warpAffine(np.full((sh, sw), 255, np.uint8), P, (W, H), flags=cv2.INTER_NEAREST)
+    dist = cv2.distanceTransform((hard == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    t = np.clip(dist / reach, 0, 1)
+    w = 1 - t * t * (3 - 2 * t)  # 원본 안과 경계 = 1, reach 밖 = 0 (smoothstep)
+    ys, xs = np.mgrid[0:H, 0:W].astype(np.float32)
+    d = exact - base
+    mx = base[0, 0] * xs + base[0, 1] * ys + base[0, 2] + w * (d[0, 0] * xs + d[0, 1] * ys + d[0, 2])
+    my = base[1, 0] * xs + base[1, 1] * ys + base[1, 2] + w * (d[1, 0] * xs + d[1, 1] * ys + d[1, 2])
+    out = cv2.remap(full, mx.astype(np.float32), my.astype(np.float32), cv2.INTER_LANCZOS4,
+                    borderMode=cv2.BORDER_REPLICATE)
+    return out, gap
+
+
 def composite(generated: Image.Image, src: Image.Image, layout: Layout, feather: int = 24,
               align: bool = True, color_match: bool = True) -> tuple[Image.Image, dict]:
     """생성 결과를 최종 해상도로 올리고, 원본 영역은 원본 픽셀로 되돌린다.
@@ -168,21 +234,21 @@ def composite(generated: Image.Image, src: Image.Image, layout: Layout, feather:
       - 모델 출력을 움직여 원본을 계획한 자리에 둘 수 있으면 그렇게 한다 (모델이 원본을 작게 그려
         옆에 원본에 없던 띠를 만든 경우, 그 띠는 화면 밖으로 밀려난다).
       - 모델이 원본을 크게 그려 그렇게 하면 화면 가장자리가 비는 경우에는, 모델이 그린 자리에 원본을 붙인다.
+      - 모델이 원본을 가로·세로 다른 비율로 그렸으면 경계 근처의 생성 영역을 그 모양에 맞춘다 (warp_generated).
     color_match=True면 생성 영역의 색을 원본에 맞춘다 (원본 픽셀은 그대로)."""
     W, H = layout.width, layout.height
     full = np.asarray(generated.convert("RGB").resize((W, H), Image.LANCZOS))
     M_plan = planned_matrix(src, layout)
-    M, info = estimate_matrix(generated, src, layout) if align else (None, {"align": "off"})
+    M, F, info = estimate_matrix(generated, src, layout) if align else (None, None, {"align": "off"})
     if M is None:
         M = M_plan
     else:
         # 모델 출력 좌표 -> 계획 좌표. 이렇게 옮긴 모델 출력이 화면을 다 덮으면 계획한 배치를 쓴다
         T = _h(M_plan) @ np.linalg.inv(_h(M))
-        if _covers(T, W, H, tol=4):
-            full = cv2.warpAffine(full, T[:2], (W, H), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE)
-            M, info = M_plan, {**info, "placement": "planned"}
-        else:
-            info = {**info, "placement": "model"}
+        P = M_plan if _covers(T, W, H, tol=4) else M
+        full, gap = warp_generated(full, M, F, P, src.size, reach=W / 2)
+        info = {**info, "placement": "planned" if P is M_plan else "model", "affine_gap_px": round(gap, 1)}
+        M = P
     orig = cv2.warpAffine(np.asarray(src.convert("RGB")), M, (W, H), flags=cv2.INTER_LANCZOS4,
                           borderMode=cv2.BORDER_REPLICATE)
     m = warped_mask(M, src, W, H, feather)
